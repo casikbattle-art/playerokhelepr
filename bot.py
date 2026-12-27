@@ -32,7 +32,12 @@ for an explicitly confirmed owner message in a verified open private chat.
 Each confirmation is one-use, persisted before dispatch; unknown results are
 never retried automatically. Verify the chat on Playerok before sending again.
 All other marketplace mutations are forbidden.
-Polling reads up to 30 recent chats/sales/lots once a minute. Initial scan is a
+Polling reads up to 30 recent chats/sales/lots once a minute (separate stages).
+Profile uses the pinned SDK public viewer endpoint directly, without an
+unused balance lookup. An HTTP 404 is shown for its exact operation, not
+assumed to mean an invalid key. Render logs contain fixed diagnostic labels
+and numeric status only. One unavailable section does not erase the others.
+Initial scan of each category is a
 silent baseline; later last-message and sale status changes notify OWNER_ID.
 Multiple messages between polls or beyond the recent page can be missed.
 Opening a chat reads at most 30 recent messages without marking it read.
@@ -120,6 +125,10 @@ SCHEMA = (
         owner bigint NOT NULL, account text NOT NULL, kind text NOT NULL,
         entity text NOT NULL, marker text NOT NULL, stamp bigint NOT NULL,
         seen_at timestamptz NOT NULL, PRIMARY KEY (owner,account,kind,entity)
+    )""",
+    """CREATE TABLE IF NOT EXISTS pm5_scan (
+        owner bigint NOT NULL, account text NOT NULL, category text NOT NULL,
+        scanned bigint NOT NULL, PRIMARY KEY(owner,account,category)
     )""",
     """CREATE TABLE IF NOT EXISTS pm4_send (
         owner bigint NOT NULL, request_id uuid NOT NULL,
@@ -418,7 +427,151 @@ READ_QUERY_HASHES = {
     "Deals": "d5ad5ca0e65488b4667448f688f7b0ade7bd6fedf4670ea5932261b9b89e18d0",
     "Items": "f32970a261726150b6a9a4662d332132c0e6a04016013ebaeab9aa4893b08450",
 }
-READ_REST = {"/v2/rest-api/public/viewer", "/v2/rest-api/public/viewer/balance"}
+READ_REST = {"/v2/rest-api/public/viewer"}
+
+
+SELLER_STAGES = {"profile", "chats", "sales", "goods", "storage", "telegram", "chat-read", "monitor"}
+SELLER_OPERATIONS = {"Viewer", "Chats", "Deals", "Items", "Chat", "ChatMessages", "CreateChatMessage",
+                     "db-read", "db-write", "sendMessage", "startup", "guard"}
+GQL_CODES = {"UNAUTHENTICATED", "UNAUTHORIZED", "FORBIDDEN", "BAD_USER_INPUT",
+             "GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED", "BAD_REQUEST",
+             "INTERNAL_SERVER_ERROR", "RATE_LIMITED", "TOO_MANY_REQUESTS", "NOT_FOUND"}
+
+
+class SellerFault(RuntimeError):
+    """Only a fixed diagnostic code; never the response body or request URL."""
+
+    def __init__(self, category, operation="guard", status=None):
+        self.category = category
+        self.operation = operation
+        self.status = status
+        super().__init__("Seller request refused")
+
+
+def seller_diagnostic(stage, operation, exc=None, *, state=None, count=None, more=False, skipped=0):
+    """Owner-only diagnostic record, comprised of fixed labels and numbers."""
+    stage = stage if stage in SELLER_STAGES else "monitor"
+    operation = operation if operation in SELLER_OPERATIONS else "guard"
+    info = {"stage": stage, "operation": operation, "state": state or ("error" if exc else "ok"),
+            "category": "OK" if exc is None else "UNKNOWN", "http_status": None,
+            "sdk": None, "code": None, "time": int(time.time()), "count": count,
+            "more": bool(more), "skipped": int(skipped), "retry": 60}
+    if exc is None:
+        if state in {"pending", "skipped", "disabled"}:
+            info["category"] = {"pending":"PENDING", "skipped":"SKIPPED", "disabled":"NO_KEY"}[state]
+        elif skipped:
+            info["category"] = "ROWS_WITHHELD"
+        return info
+    name = type(exc).__name__
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", name):
+        info["sdk"] = name
+    if isinstance(exc, SellerFault):
+        info["category"] = exc.category
+        if exc.operation in SELLER_OPERATIONS:
+            info["operation"] = exc.operation
+        if type(exc.status) is int and 100 <= exc.status <= 599:
+            info["http_status"] = exc.status
+    elif stage == "storage":
+        info["category"] = "DATABASE"
+    elif stage == "telegram":
+        info["category"] = "TELEGRAM_DELIVERY"
+    elif isinstance(exc, ImportError):
+        info["category"] = "DEPENDENCY"
+    elif name == "GraphQLError":
+        info["category"] = "GRAPHQL"
+        code = getattr(exc, "code", None)
+        info["code"] = code if isinstance(code, str) and code in GQL_CODES else "UNRECOGNIZED"
+        if info["code"] in {"UNAUTHENTICATED","UNAUTHORIZED","FORBIDDEN"}:
+            info["category"] = "AUTH"
+        elif info["code"] in {"RATE_LIMITED","TOO_MANY_REQUESTS"}:
+            info["category"] = "RATE_LIMIT"
+    else:
+        status = getattr(exc, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            info["http_status"] = status
+            info["category"] = ("AUTH" if status in {401,403} else "RATE_LIMIT" if status == 429
+                                else "HTTP_NOT_FOUND" if status == 404 else "HTTP")
+        elif name in {"RequestTimeoutError", "TimeoutError", "ReadTimeout", "ConnectTimeout"}:
+            info["category"] = "TIMEOUT"
+        elif name in {"NetworkError", "TransportError", "ConnectError", "ClientConnectorError"}:
+            info["category"] = "NETWORK"
+        elif isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)) or name == "PlayerokError":
+            info["category"] = "SCHEMA"
+        elif name == "AuthRequiredError":
+            info["category"] = "AUTH"
+    if info["category"] == "RATE_LIMIT":
+        import math
+        retry = getattr(exc, "retry_after", None)
+        if isinstance(retry, (int,float)) and math.isfinite(retry):
+            info["retry"] = max(60, int(retry)+1)
+    elif info["category"] == "AUTH":
+        info["retry"] = 300
+    return info
+
+
+def seller_diag_text(d):
+    state, category = d["state"], d["category"]
+    if state == "ok":
+        text = "Получено" if d.get("count") is None else "Получено: "+str(d["count"])
+        if d.get("skipped"):
+            text += ". Не показано непроверенных записей: "+str(d["skipped"])
+        return text
+    if state == "pending": return "Ожидается проверка."
+    if state == "disabled": return "Укажите PLAYEROK_API_KEY в Environment."
+    if state == "skipped": return "Не проверялось: предыдущая стадия недоступна."
+    messages = {
+        "HTTP_NOT_FOUND": "Playerok API вернул HTTP 404: маршрут не найден.",
+        "AUTH": "Playerok API отказал в доступе. Проверьте API-ключ и права.",
+        "RATE_LIMIT": "Лимит запросов Playerok; повтор будет позже.",
+        "HTTP": "Playerok API вернул ошибку HTTP.",
+        "GRAPHQL": "Playerok API отклонил GraphQL-запрос или вернул ошибку схемы.",
+        "SCHEMA": "Ответ Playerok не соответствует проверенной схеме SDK.",
+        "NETWORK": "Сетевое соединение, DNS или TLS не удалось.",
+        "TIMEOUT": "Истекло время ожидания ответа Playerok.",
+        "GUARD_HOST": "Запрос вне разрешённого публичного API остановлен.",
+        "GUARD_AUTH": "Защита остановила запрос с неожиданной авторизацией.",
+        "GUARD_OPERATION": "Защита остановила неподтверждённую операцию SDK.",
+        "GUARD_REDIRECT": "Перенаправление API запрещено; данные ключа не отправлены дальше.",
+        "DEPENDENCY": "Не найдена необходимая зависимость Python.",
+        "DATABASE": "Не удалось сохранить или прочитать контрольные точки в PostgreSQL.",
+        "TELEGRAM_DELIVERY": "Не удалось отправить уведомление Telegram. Данные Playerok при этом доступны.",
+        "UNKNOWN": "Не удалось завершить эту стадию. Проверьте код диагностики.",
+    }
+    text = messages.get(category, messages["UNKNOWN"])
+    if d["http_status"] is not None and category != "HTTP_NOT_FOUND":
+        text += " HTTP "+str(d["http_status"])+"."
+    if d.get("code"):
+        text += " GraphQL "+d["code"]+"."
+    return text
+
+
+def seller_log(d):
+    LOG.warning("Playerok diagnostic stage=%s operation=%s category=%s http_status=%s sdk=%s code=%s",
+                d["stage"], d["operation"], d["category"], d["http_status"] or "-", d["sdk"] or "-",
+                d["code"] or "-")
+
+
+async def seller_identity(account):
+    # Same public /viewer used by pinned SDK's get_me(), but omit SDK's optional
+    # /viewer/balance fallback; this monitor never uses account balance.
+    from PlayerokAPI.common.endpoints import Service
+    value = await account.rest.get(Service.BFF, "/viewer", auth=True)
+    if not isinstance(value, dict):
+        raise ValueError("Non-object public viewer")
+    ident = seller_id(value.get("id"))
+    if not ident:
+        raise ValueError("Missing documented seller identifier")
+    return ident, seller_text(value.get("username"),80) or "Playerok"
+
+
+def seller_page(page):
+    rows = page.items
+    if not isinstance(rows, list) or (not rows and (page.total_count > 0 or page.has_next_page)):
+        raise ValueError("Unexpected empty connection")
+    return rows[:30]
+
+
+
 
 
 def seller_transport(key: str, downstream=None, send_once=None):
@@ -432,19 +585,27 @@ def seller_transport(key: str, downstream=None, send_once=None):
 
         async def handle_async_request(self, req):
             nonlocal mutation_attempted
-            ok = (
+            allowed_host = (
                 req.url.scheme == "https" and req.url.host == PLAYEROK_HOST
                 and req.url.port in {443, None} and not req.url.username
                 and not req.url.password and not req.url.query
-                and hmac.compare_digest(req.headers.get("Authorization", ""), "Bearer " + key)
             )
+            if not allowed_host:
+                raise SellerFault("GUARD_HOST")
+            if not hmac.compare_digest(req.headers.get("Authorization", ""), "Bearer " + key):
+                raise SellerFault("GUARD_AUTH")
+            ok, op_label = True, "guard"
             if ok and req.method == "GET":
                 ok = req.url.path in READ_REST
+                if ok:
+                    op_label = "Viewer"
             elif ok and req.method == "POST":
                 try:
                     payload = json.loads(await req.aread())
                     q = payload["query"]
                     op = payload["operationName"]
+                    if isinstance(op,str) and op in SELLER_OPERATIONS:
+                        op_label = op
                     digest = hashlib.sha256(q.encode()).hexdigest()
                     ok = (req.url.path == "/v2/graphql" and isinstance(q, str)
                           and q.lstrip().startswith("query ")
@@ -462,14 +623,14 @@ def seller_transport(key: str, downstream=None, send_once=None):
             else:
                 ok = False
             if not ok:
-                raise RuntimeError("Public SDK request rejected by strict operation guard")
+                raise SellerFault("GUARD_OPERATION",op_label)
             for header in ("Cookie", "Origin", "Referer"):
                 req.headers.pop(header, None)
             req.headers["User-Agent"] = "PlayerokMonitor/4.0 (personal seller monitor)"
             response = await self.downstream.handle_async_request(req)
             if 300 <= response.status_code < 400:
                 await response.aclose()
-                raise RuntimeError("Public API redirect refused")
+                raise SellerFault("GUARD_REDIRECT",op_label,response.status_code)
             response.headers.pop("Set-Cookie", None)
             return response
 
@@ -538,62 +699,100 @@ class SellerSource:
     async def snapshot(self):
         from PlayerokAPI import Account
 
+        diagnostics = {}
+        result = {"id": None, "name": "", "chats": [], "sales": [], "goods": [],
+                  "observations": [], "more": False, "diagnostics": diagnostics}
         async with self.client() as http:
             async with Account(api_key=self.key, client=http, retries=0, user_agent="PlayerokMonitor/4.0") as account:
-                me = await account.get_me()
-                mine = seller_id(me.id)
-                if not mine:
-                    raise ValueError("Invalid seller profile response")
-                chats = await account.chats.search(first=30)
-                deals = await account.deals.search(first=30, filter={"direction": "OUT"})
-                goods = await account.items.search(first=30, user_id=mine)
-                ch, sale, lots, observations = [], [], [], []
-                for c in chats.items[:30]:
-                    cid = seller_id(c.id)
-                    if not cid:
+                try:
+                    mine, name = await seller_identity(account)
+                    result.update(id=mine, name=name)
+                    diagnostics["profile"] = seller_diagnostic("profile", "Viewer")
+                except Exception as exc:
+                    diagnostics["profile"] = seller_diagnostic("profile", "Viewer", exc)
+                    for stage, op in (("chats","Chats"),("sales","Deals"),("goods","Items")):
+                        diagnostics[stage] = seller_diagnostic(stage, op, state="skipped")
+                    return result
+
+                def read_chats(page):
+                    ch, observations, skipped = [], [], 0
+                    for c in seller_page(page):
+                        cid = seller_id(c.id)
+                        if not cid:
+                            skipped += 1
+                            continue
+                        mate = c.companion(mine)
+                        pname = seller_text(getattr(mate, "username", None), 80) or "Чат"
+                        last = seller_message(c.last_message, mine) if c.last_message is not None else None
+                        participants = {seller_id(person.id) for person in c.participants}
+                        writable = (seller_enum(c.type) == "PM" and c.raw.get("isTextingAllowed") is True
+                                    and bool(mate and seller_id(mate.id)) and mine in participants)
+                        ch.append({"id": cid, "name": pname, "unread": c.unread_messages_counter,
+                                   "message": last, "writable": writable, "url": "https://playerok.com/chats/" + cid})
+                        stamp = seller_time(c.started_at) or seller_time(c.created_at)
+                        if last and last["time"]:
+                            observations.append(("message", cid, last["id"], last["time"], last["incoming"],
+                                                 "Новое сообщение Playerok: " + pname + "\n" + last["text"][:300]
+                                                 + "\nhttps://playerok.com/chats/" + cid))
+                        elif stamp:
+                            observations.append(("chat", cid, cid, stamp, True,
+                                                 "Новый чат Playerok: " + pname + "\nhttps://playerok.com/chats/" + cid))
+                    return ch, observations, skipped
+
+                def read_sales(page):
+                    sales, observations, skipped = [], [], 0
+                    for d in seller_page(page):
+                        did = seller_id(d.id)
+                        status = seller_enum(d.status)
+                        if not did or seller_enum(d.direction) != "OUT" or not status:
+                            skipped += 1
+                            continue
+                        title = seller_text(getattr(d.item, "name", None), 160) or "Продажа"
+                        stamp = seller_time(d.updated_at) or seller_time(d.created_at)
+                        sales.append({"id": did, "title": title, "status": status,
+                                      "time": stamp, "url": "https://playerok.com/deal/" + did})
+                        if stamp:
+                            observations.append(("deal", did, status, stamp, True,
+                                                 "Продажа Playerok: " + title + "\nСтатус: " + status
+                                                 + "\nhttps://playerok.com/deal/" + did))
+                    return sales, observations, skipped
+
+                def read_goods(page):
+                    lots, skipped = [], 0
+                    for item in seller_page(page):
+                        iid = seller_id(item.id)
+                        actual_owner = seller_id(getattr(item.user, "id", None))
+                        if not iid or (actual_owner != mine and not (item.is_mine and not actual_owner)):
+                            skipped += 1
+                            continue
+                        lots.append({"id": iid, "title": seller_text(item.name, 160) or "Товар",
+                                     "status": seller_enum(item.status)})
+                    return lots, [], skipped
+
+                calls = (
+                    ("chats", "Chats", lambda: account.chats.search(first=30), read_chats),
+                    ("sales", "Deals", lambda: account.deals.search(first=30, filter={"direction": "OUT"}), read_sales),
+                    ("goods", "Items", lambda: account.items.search(first=30, user_id=mine), read_goods),
+                )
+                stopped = False
+                for stage, op, call, parse in calls:
+                    if stopped:
+                        diagnostics[stage] = seller_diagnostic(stage, op, state="skipped")
                         continue
-                    mate = c.companion(mine)
-                    name = seller_text(getattr(mate, "username", None), 80) or "Чат"
-                    last = seller_message(c.last_message, mine) if c.last_message is not None else None
-                    participants = {seller_id(person.id) for person in c.participants}
-                    writable = (seller_enum(c.type) == "PM" and c.raw.get("isTextingAllowed") is True
-                                and bool(mate and seller_id(mate.id)) and mine in participants)
-                    ch.append({"id": cid, "name": name, "unread": c.unread_messages_counter,
-                               "message": last, "writable": writable, "url": "https://playerok.com/chats/" + cid})
-                    if last and last["time"]:
-                        observations.append(("message", cid, last["id"], last["time"], last["incoming"],
-                                             "Новое сообщение Playerok: " + name + "\n" + last["text"][:300]
-                                             + "\nhttps://playerok.com/chats/" + cid))
-                    elif seller_time(c.created_at):
-                        observations.append(("chat", cid, cid, seller_time(c.created_at), True,
-                                             "Новый чат Playerok: " + name + "\nhttps://playerok.com/chats/" + cid))
-                for d in deals.items[:30]:
-                    did = seller_id(d.id)
-                    status = seller_enum(d.status)
-                    if not did or seller_enum(d.direction) != "OUT" or not status:
-                        continue
-                    title = seller_text(getattr(d.item, "name", None), 160) or "Продажа"
-                    stamp = seller_time(d.updated_at) or seller_time(d.created_at)
-                    sale.append({"id": did, "title": title, "status": status,
-                                 "time": stamp, "url": "https://playerok.com/deal/" + did})
-                    if stamp:
-                        observations.append(("deal", did, status, stamp, True,
-                                             "Продажа Playerok: " + title + "\nСтатус: " + status
-                                             + "\nhttps://playerok.com/deal/" + did))
-                for item in goods.items[:30]:
-                    iid = seller_id(item.id)
-                    # Only the requested seller's own rows.
-                    actual_owner = seller_id(getattr(item.user, "id", None))
-                    if not iid or (actual_owner != mine and not (item.is_mine and not actual_owner)):
-                        continue
-                    lots.append({"id": iid, "title": seller_text(item.name, 160) or "Товар",
-                                 "status": seller_enum(item.status)})
-                return {
-                    "id": mine, "name": seller_text(me.username, 80) or "Playerok",
-                    "chats": ch, "sales": sale, "goods": lots,
-                    "observations": observations,
-                    "more": bool(chats.has_next_page or deals.has_next_page or goods.has_next_page),
-                }
+                    try:
+                        page = await call()
+                        rows, observations, skipped = parse(page)
+                        result[stage] = rows
+                        result["observations"].extend(observations)
+                        more = bool(page.has_next_page)
+                        result["more"] = result["more"] or more
+                        diagnostics[stage] = seller_diagnostic(stage, op, count=len(rows), more=more, skipped=skipped)
+                    except Exception as exc:
+                        d = seller_diagnostic(stage, op, exc)
+                        diagnostics[stage] = d
+                        if d["category"] == "RATE_LIMIT" or d["http_status"] == 401 or d["code"] in {"UNAUTHENTICATED","UNAUTHORIZED"}:
+                            stopped = True
+                return result
 
     async def messages(self, account_id, chat_id):
         from PlayerokAPI import Account
@@ -601,8 +800,8 @@ class SellerSource:
         async with self.client() as http:
             async with Account(api_key=self.key, client=http, retries=0, user_agent="PlayerokMonitor/4.0") as account:
                 # A selected chat must belong to the current key's account snapshot.
-                me = await account.get_me()
-                if seller_id(me.id) != account_id:
+                uid,_ = await seller_identity(account)
+                if uid != account_id:
                     raise RuntimeError("Seller changed")
                 page = await account.chats.messages(chat_id, limit=30)
                 return [value for m in page.items[:30] if (value := seller_message(m, account_id))]
@@ -614,8 +813,8 @@ class SellerSource:
         async with self.client(send_once=(chat_id, text)) as http:
             async with Account(api_key=self.key, client=http, retries=0, user_agent="PlayerokMonitor/4.0") as account:
                 try:
-                    me = await account.get_me()
-                    if seller_id(me.id) != account_id:
+                    uid,_ = await seller_identity(account)
+                    if uid != account_id:
                         raise SellerSendDenied
                     chat = await account.chats.get(chat_id)
                     participants = {seller_id(person.id) for person in chat.participants}
@@ -637,7 +836,7 @@ class SellerSource:
 
 
 class SellerMonitor:
-    """Recent snapshots; persistent, content-free change markers per seller."""
+    """Recent snapshots, per-section diagnostics and content-free durable markers."""
 
     def __init__(self, cfg, db, bot, source=None):
         self.cfg = cfg
@@ -649,108 +848,175 @@ class SellerMonitor:
         self.checked = 0
         self.error = "" if source else "Добавьте PLAYEROK_API_KEY в Environment на своём Render."
         self.lock = asyncio.Lock()
+        self.next_delay = 60
+        self.sections = {
+            stage: seller_diagnostic(stage, op, state="pending" if source else "disabled")
+            for stage, op in (("profile","Viewer"),("chats","Chats"),("sales","Deals"),("goods","Items"),
+                              ("storage","db-read"),("telegram","sendMessage"))
+        }
+
+    def chat_live(self):
+        return not self.error and bool(self.scope and self.source and self.sections["chats"]["state"] == "ok")
+
+    def put(self, key, d):
+        self.sections[key] = d
+        if d["state"] == "error":
+            seller_log(d)
+            self.next_delay = max(self.next_delay, d["retry"])
 
     def status(self):
+        diagnostics = {k: {**d, "message": seller_diag_text(d),
+                           "stale": bool(k in {"chats","sales","goods"} and self.snapshot.get(k)
+                                         and d["state"] != "ok")} for k,d in self.sections.items()}
+        connected = bool(self.checked and not self.error)
         return {
-            "connected": bool(self.checked and not self.error),
+            "connected": connected,
+            "partial": connected and any(d["state"] != "ok" or d.get("skipped") for d in diagnostics.values()),
+            "chat_live": self.chat_live(),
             "error": self.error,
             "checked": self.checked,
             "name": self.snapshot.get("name", ""),
-            "more": bool(self.snapshot.get("more")),
+            "more": any(d.get("more") for d in diagnostics.values()),
             "chats": self.snapshot.get("chats", []),
             "sales": self.snapshot.get("sales", []),
             "goods": self.snapshot.get("goods", []),
+            "diagnostics": diagnostics,
         }
 
     def hash(self, value):
         return hmac.digest(self.cfg.key, value.encode("utf-8"), "sha256").hex()
 
+    def failed_profile(self, d, sections=None):
+        self.put("profile", d)
+        self.error = seller_diag_text(d)
+        for stage, op in (("chats","Chats"),("sales","Deals"),("goods","Items")):
+            self.put(stage, (sections or {}).get(stage, seller_diagnostic(stage, op, state="skipped")))
+        self.put("storage", seller_diagnostic("storage","db-read",state="skipped"))
+        self.put("telegram", seller_diagnostic("telegram","sendMessage",state="skipped"))
+
     async def sync(self):
         async with self.lock:
-            data = await self.source.snapshot()
+            self.next_delay = 60
+            try:
+                data = await self.source.snapshot()
+            except Exception as exc:
+                self.failed_profile(seller_diagnostic("profile","Viewer",exc))
+                return
+
+            diagnostics = data["diagnostics"]
+            profile = diagnostics["profile"]
+            if not data.get("id") or profile["state"] != "ok":
+                self.failed_profile(profile, diagnostics)
+                return
             now = int(time.time())
             scope = self.hash("playerok-account:" + data["id"])
-            if self.scope and self.scope != scope:
+            if self.scope != scope:
                 self.snapshot = {}
             self.scope = scope
-            previous = await self.db.one("SELECT scanned FROM pm3_scan WHERE owner=%s AND account=%s",
-                                         (self.cfg.owner, scope))
-            rows = await self.db.many(
-                "SELECT kind,entity,marker,stamp FROM pm3_seen WHERE owner=%s AND account=%s",
-                (self.cfg.owner, scope),
-            )
-            saved = {(k, entity): (marker, stamp) for k, entity, marker, stamp in rows}
-            cfgrow = await self.db.one("SELECT notify FROM pm2_user WHERE id=%s", (self.cfg.owner,))
-            notify = bool(cfgrow and cfgrow[0])
-            markers, changes = [], []
-            for kind, entity, marker, stamp, inbound, message in data.pop("observations"):
-                etag, mtag = self.hash("entity:" + entity), self.hash("marker:" + marker)
-                before = saved.get((kind, etag))
-                if before is not None and stamp < before[1]:
-                    continue
-                markers.append((kind, etag, mtag, stamp))
-                # First scan is a baseline: no old-message flood. Subsequent
-                # unknown rows must be new near the last successful scan.
-                changed = before is not None and before[0] != mtag and stamp >= before[1]
-                new = before is None and previous is not None and stamp >= previous[0] - 60
-                if notify and inbound and (changed or new):
-                    changes.append(message)
-            self.snapshot = data
+            self.snapshot.update(id=data["id"], name=data["name"])
             self.checked = now
+            self.error = ""
+            self.put("profile",profile)
+            completed = set()
+            for stage in ("chats","sales","goods"):
+                d = diagnostics[stage]
+                self.put(stage,d)
+                if d["state"] == "ok":
+                    self.snapshot[stage] = data[stage]
+                    completed.add(stage)
+                # Failed refresh retains last successful rows for this same seller.
+            active = completed & {"chats","sales"}
+            if not active:
+                self.put("storage",seller_diagnostic("storage","db-read",state="skipped"))
+                self.put("telegram",seller_diagnostic("telegram","sendMessage",state="skipped"))
+                return
+            try:
+                legacy = await self.db.one("SELECT scanned FROM pm3_scan WHERE owner=%s AND account=%s",
+                                           (self.cfg.owner, scope))
+                checkpoint = await self.db.many("SELECT category,scanned FROM pm5_scan WHERE owner=%s AND account=%s",
+                                                 (self.cfg.owner,scope))
+                previous = dict(checkpoint)
+                # Older release only committed its global checkpoint if all reads succeeded.
+                if legacy:
+                    for stage in ("chats","sales"):
+                        previous.setdefault(stage,legacy[0])
+                rows = await self.db.many("SELECT kind,entity,marker,stamp FROM pm3_seen WHERE owner=%s AND account=%s",
+                                          (self.cfg.owner,scope))
+                saved = {(k, entity): (marker, stamp) for k, entity, marker, stamp in rows}
+                cfgrow = await self.db.one("SELECT notify FROM pm2_user WHERE id=%s",(self.cfg.owner,))
+                notify = bool(cfgrow and cfgrow[0])
+                markers, changes = [], []
+                for kind, entity, marker, stamp, inbound, message in data["observations"]:
+                    category = "sales" if kind == "deal" else "chats"
+                    if category not in active:
+                        continue
+                    etag, mtag = self.hash("entity:" + entity), self.hash("marker:" + marker)
+                    before = saved.get((kind, etag))
+                    if before is not None and stamp < before[1]:
+                        continue
+                    markers.append((kind, etag, mtag, stamp))
+                    changed = before is not None and before[0] != mtag and stamp >= before[1]
+                    new = before is None and category in previous and stamp >= previous[category] - 60
+                    if notify and inbound and (changed or new):
+                        changes.append(message)
+            except Exception as exc:
+                self.put("storage",seller_diagnostic("storage","db-read",exc))
+                self.put("telegram",seller_diagnostic("telegram","sendMessage",state="skipped"))
+                return
+            self.put("storage",seller_diagnostic("storage","db-read"))
             if changes:
                 text = "\n\n".join(changes[:5])
                 if len(changes) > 5:
                     text += "\n\nЕщё изменений: " + str(len(changes) - 5) + ". Проверьте панель."
-                await self.bot.call("sendMessage", {"chat_id": self.cfg.owner, "text": text[:3800],
-                                                    "link_preview_options": {"is_disabled": True}})
-            async with self.db.pool.connection() as c:
-                for kind, entity, marker, stamp in markers:
-                    await c.execute(
-                        """INSERT INTO pm3_seen(owner,account,kind,entity,marker,stamp,seen_at)
-                           VALUES (%s,%s,%s,%s,%s,%s,now())
-                           ON CONFLICT(owner,account,kind,entity) DO UPDATE
-                           SET marker=excluded.marker,stamp=excluded.stamp,seen_at=now()""",
-                        (self.cfg.owner, scope, kind, entity, marker, stamp),
-                    )
-                await c.execute(
-                    """INSERT INTO pm3_scan(owner,account,scanned) VALUES (%s,%s,%s)
-                       ON CONFLICT(owner,account) DO UPDATE SET scanned=excluded.scanned""",
-                    (self.cfg.owner, scope, now),
-                )
-                await c.execute("DELETE FROM pm3_seen WHERE owner=%s AND seen_at < now() - interval '90 days'",
-                                (self.cfg.owner,))
-            self.error = ""
+                try:
+                    await self.bot.call("sendMessage", {"chat_id": self.cfg.owner, "text": text[:3800],
+                                                        "link_preview_options": {"is_disabled": True}})
+                    self.put("telegram",seller_diagnostic("telegram","sendMessage",count=1))
+                except Exception as exc:
+                    self.put("telegram",seller_diagnostic("telegram","sendMessage",exc))
+                    return
+            else:
+                self.put("telegram",seller_diagnostic("telegram","sendMessage",count=0))
+            try:
+                async with self.db.pool.connection() as c:
+                    for kind, entity, marker, stamp in markers:
+                        await c.execute(
+                            """INSERT INTO pm3_seen(owner,account,kind,entity,marker,stamp,seen_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,now())
+                               ON CONFLICT(owner,account,kind,entity) DO UPDATE
+                               SET marker=excluded.marker,stamp=excluded.stamp,seen_at=now()""",
+                            (self.cfg.owner, scope, kind, entity, marker, stamp),
+                        )
+                    for category in sorted(active):
+                        await c.execute(
+                            """INSERT INTO pm5_scan(owner,account,category,scanned) VALUES (%s,%s,%s,%s)
+                               ON CONFLICT(owner,account,category) DO UPDATE SET scanned=excluded.scanned""",
+                            (self.cfg.owner,scope,category,now),
+                        )
+                    await c.execute("DELETE FROM pm3_seen WHERE owner=%s AND seen_at < now() - interval '90 days'",
+                                    (self.cfg.owner,))
+                self.put("storage",seller_diagnostic("storage","db-write"))
+            except Exception as exc:
+                self.put("storage",seller_diagnostic("storage","db-write",exc))
 
     async def run(self):
         if self.source is None:
             return
-        from PlayerokAPI.exceptions import ForbiddenError, RateLimitError, UnauthorizedError
-        import math
-
         while True:
-            delay = 60
+            self.next_delay = 60
             try:
                 await self.sync()
-            except RateLimitError as exc:
-                retry = exc.retry_after
-                if isinstance(retry, (int, float)) and math.isfinite(retry):
-                    delay = max(delay, retry)
-                self.error = "Playerok ограничил частоту запросов. Ожидаем перед следующей проверкой."
-            except (UnauthorizedError, ForbiddenError):
-                delay = 300
-                self.error = "Playerok отказал в доступе. Проверьте права и срок API-ключа."
             except Exception as exc:
-                # Never include API response, URL query or exception text in logs.
-                self.error = "Не удалось обновить данные или отправить уведомление. Повторим проверку."
-                LOG.warning("Playerok monitoring failed (%s)", type(exc).__name__)
-            await asyncio.sleep(delay)
+                # No exception body, payload, key, account ID or private data in logs.
+                self.failed_profile(seller_diagnostic("monitor","startup",exc))
+            await asyncio.sleep(self.next_delay)
 
     async def chat(self, cid):
-        if self.error or not self.source or cid not in {x["id"] for x in self.snapshot.get("chats", [])}:
-            raise LookupError("Chat not in seller snapshot")
+        if not self.chat_live() or cid not in {x["id"] for x in self.snapshot.get("chats", [])}:
+            raise LookupError("Chat not in verified current seller snapshot")
         async with self.lock:
-            if cid not in {x["id"] for x in self.snapshot.get("chats", [])}:
-                raise LookupError("Chat not in seller snapshot")
+            if not self.chat_live() or cid not in {x["id"] for x in self.snapshot.get("chats", [])}:
+                raise LookupError("Chat not in verified current seller snapshot")
             return await self.source.messages(self.snapshot["id"], cid)
 
 
@@ -1132,15 +1398,16 @@ def create_app(cfg: Config, override_db=None, override_bot=None, override_seller
         except LookupError:
             return fail(404, "Чат не найден в последней выборке.")
         except Exception as exc:
-            LOG.warning("Playerok chat read failed (%s)", type(exc).__name__)
-            return fail(503, "Не удалось прочитать сообщения.")
+            d = seller_diagnostic("chat-read","ChatMessages",exc)
+            seller_log(d)
+            return fail(503, seller_diag_text(d))
 
     def send_binding(monitor, cid, text):
         return monitor.scope, monitor.hash("send-chat:" + cid), monitor.hash("send-text:" + text)
 
     def chat_writable(monitor, cid):
-        return not monitor.error and bool(monitor.source and monitor.scope
-            and any(x["id"] == cid and x.get("writable") is True for x in monitor.snapshot.get("chats", [])))
+        return monitor.chat_live() and any(x["id"] == cid and x.get("writable") is True
+                                           for x in monitor.snapshot.get("chats", []))
 
     async def prepare_message(req):
         body = await json_body(req, 8192)
@@ -1438,7 +1705,11 @@ HTML = r'''<!DOCTYPE html>
         --shadow: 0 20px 60px #0002;
         --success: #67e3bd;
         --error: #ffacac;
-        --safe: max(18px, env(safe-area-inset-bottom));
+        --safe: 18px;
+        --frame-top: calc(max(env(safe-area-inset-top,0px),var(--tg-safe-area-inset-top,0px)) + var(--tg-content-safe-area-inset-top,0px));
+        --frame-right: calc(max(env(safe-area-inset-right,0px),var(--tg-safe-area-inset-right,0px)) + var(--tg-content-safe-area-inset-right,0px));
+        --frame-bottom: calc(max(env(safe-area-inset-bottom,0px),var(--tg-safe-area-inset-bottom,0px)) + var(--tg-content-safe-area-inset-bottom,0px));
+        --frame-left: calc(max(env(safe-area-inset-left,0px),var(--tg-safe-area-inset-left,0px)) + var(--tg-content-safe-area-inset-left,0px));
         color-scheme: dark;
       }
       [data-theme="light"] {
@@ -1480,7 +1751,8 @@ HTML = r'''<!DOCTYPE html>
         display: flex;
         flex-direction: column;
         height: 100dvh;
-        height: var(--tg-viewport-height, 100dvh);
+        height: var(--tg-viewport-height, var(--pm-height, 100dvh));
+        padding: var(--frame-top) var(--frame-right) var(--frame-bottom) var(--frame-left);
         overflow: hidden;
         font:
           15px/1.45 -apple-system,
@@ -1912,7 +2184,7 @@ HTML = r'''<!DOCTYPE html>
         min-height: 0;
         overflow: auto;
         scrollbar-width: none;
-        padding: max(20px, env(safe-area-inset-top)) 24px 16px;
+        padding: 20px 24px 16px;
       }
       #main::-webkit-scrollbar {
         display: none;
@@ -2011,7 +2283,7 @@ HTML = r'''<!DOCTYPE html>
         position: fixed;
         left: 50%;
         transform: translateX(-50%);
-        bottom: calc(99px + var(--safe));
+        bottom: calc(99px + var(--safe) + var(--frame-bottom));
         width: max-content;
         max-width: calc(100% - 32px);
         padding: 12px 19px;
@@ -2685,7 +2957,9 @@ HTML = r'''<!DOCTYPE html>
 .pm-consent{display:flex;align-items:flex-start;gap:9px;font-size:13px;line-height:1.4}
 .pm-consent input{flex:none;margin-top:3px}
 .pm-message-preview{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;max-height:40vh;overflow:auto}
-#sendDialog{width:min(95vw,460px)}
+#sendDialog{width:min(calc(95vw - var(--frame-left) - var(--frame-right)),460px);max-height:calc(90dvh - var(--frame-top) - var(--frame-bottom));overflow:auto}
+.pm-stage-note{color:var(--muted);overflow-wrap:anywhere}
+#sellerDiagnostics code{overflow-wrap:anywhere;white-space:pre-wrap}
 #draftPanel summary{cursor:pointer;font-weight:600}
 #sendState,#draftReason{overflow-wrap:anywhere;white-space:pre-wrap}
 #file{display:none}
@@ -2722,6 +2996,11 @@ button:disabled{cursor:not-allowed;opacity:.55}
   <h2>Подключение Playerok</h2><span class="pill" id="sellerBadge">Проверка</span></div>
   <p class="pm-note js-connection"></p>
   <p id="sellerState"></p>
+  <details id="sellerDiagnosticPanel">
+    <summary>Диагностика подключения</summary>
+    <div id="sellerDiagnostics" class="col"></div>
+    <small>В Render Logs найдите строку «Playerok diagnostic». В ней нет API-ключа, текста переписок или данных аккаунта.</small>
+  </details>
   <button id="sellerRefresh">Обновить панель</button><small>До 30 последних чатов, продаж и товаров. При первом запуске существующие события не рассылаются.</small>
   <a class="btn pm-button" href="https://t.me/playerok_bot" target="_blank" rel="noopener noreferrer">Официальный бот Playerok</a>
   <small>Официальный бот работает отдельно и не передаёт данные в этот кабинет.</small></article>
@@ -2977,12 +3256,42 @@ $("copyDraft").onclick=()=>{
   $("manualText").value=$("draftText").value.slice(0,1500);
   $("manualText").focus(); $("sendState").textContent="Черновик вставлен. Проверьте текст и отправьте вручную.";
 };
-function sellerRows(id, rows, make) {
+function sellerRows(id, rows, make, diagnostic=null) {
   const pane = $(id); pane.replaceChildren();
+  if(diagnostic && diagnostic.state!=="ok") {
+    const p=document.createElement("p");p.className="small pm-stage-note";
+    p.textContent=(rows.length?"Последние сохранённые данные. ":"Раздел пока недоступен. ")+diagnostic.message;
+    pane.append(p);
+  } else if(diagnostic?.skipped) {
+    const p=document.createElement("p");p.className="small pm-stage-note";
+    p.textContent=diagnostic.message;pane.append(p);
+  }
   if (!rows.length) {
-    const info = document.createElement("p"); info.textContent = "Нет данных."; pane.append(info); return;
+    if(!diagnostic || (diagnostic.state==="ok" && !diagnostic.skipped)) {
+      const info = document.createElement("p"); info.textContent = "Нет записей в последней выборке."; pane.append(info);
+    }
+    return;
   }
   rows.forEach(item=>pane.append(make(item)));
+}
+function renderDiagnostics(diags) {
+  const parent=$("sellerDiagnostics");parent.replaceChildren();
+  const titles={profile:"Профиль",chats:"Чаты",sales:"Продажи",goods:"Товары",storage:"PostgreSQL",telegram:"Уведомления Telegram"};
+  let failing=false;
+  Object.entries(titles).forEach(([key,name])=>{
+    const d=diags[key];if(!d)return;
+    const row=document.createElement("div");row.className="glass pad col";
+    const title=document.createElement("b");title.textContent=name+" · "+d.operation;
+    const text=document.createElement("p");text.textContent=d.message;
+    const details=document.createElement("code");
+    details.textContent=d.category+(d.http_status?" · HTTP "+d.http_status:"")+(d.sdk?" · "+d.sdk:"")
+      +(d.code?" · "+d.code:"");
+    row.append(title,text,details);parent.append(row);
+    if(d.state==="error") failing=true;
+  });
+  if(failing && !$("sellerDiagnosticPanel").dataset.seenError) {
+    $("sellerDiagnosticPanel").open=true;$("sellerDiagnosticPanel").dataset.seenError="1";
+  }
 }
 function sellerCard(title, body) {
   const card=document.createElement("div"); card.className="glass pad col";
@@ -3027,31 +3336,60 @@ async function refreshSeller() {
     if (!token || generation!==sellerGeneration) return;
     if(currentSellerChat && !sending && !preparing) {
       const fresh=data.chats.find(x=>x.id===currentSellerChat.id);
-      if(!data.connected || !fresh || !fresh.writable) {
+      if(!data.chat_live || !fresh || !fresh.writable) {
         clearBuyerTools(); currentSellerChat=null; sellerChatEpoch++;
       }
     }
-    $("sellerBadge").textContent=data.connected?"Подключён":"Нет связи";
-    $("sellerState").textContent=(data.name?data.name+" · ":"")+(data.error||"Проверено")+
+    $("sellerBadge").textContent=data.connected?(data.partial?"Частично":"Подключён"):"Нет связи";
+    $("sellerState").textContent=(data.name?data.name+" · ":"")+(data.error||(data.partial?"Часть данных недоступна. См. диагностику.":"Проверено"))+
       (data.checked?" · "+new Date(data.checked*1000).toLocaleString("ru-RU"):"")+(data.more?" · Показана первая страница.":"");
+    const diag=data.diagnostics||{};
+    renderDiagnostics(diag);
     sellerRows("sellerChats",data.chats,c=>{
       const card=sellerCard(c.name+(c.unread?" · "+c.unread:""),c.message?.text||"");
-      const b=document.createElement("button"); b.textContent="Читать"; b.onclick=()=>showSellerChat(c); b.disabled=!data.connected;
+      const b=document.createElement("button"); b.textContent="Читать"; b.onclick=()=>showSellerChat(c); b.disabled=!data.chat_live;
       card.append(b,sellerLink("На Playerok",c.url)); return card;
-    });
-    sellerRows("sellerGoods",data.goods,g=>sellerCard(g.title,g.status));
+    },diag.chats);
+    sellerRows("sellerGoods",data.goods,g=>sellerCard(g.title,g.status),diag.goods);
     sellerRows("sellerSales",data.sales,d=>{
       const row=sellerCard(d.title,d.status); row.append(sellerLink("На Playerok",d.url)); return row;
-    });
+    },diag.sales);
   } catch(e) { if(token && generation===sellerGeneration) $("sellerState").textContent=e.message; }
   finally { sellerBusy=false; }
 }
 $("sellerRefresh").onclick=refreshSeller;
-tg?.ready();
-tg?.expand();
+// PM_TELEGRAM_FULLSCREEN_START
+function initTelegramViewport(app, doc) {
+  if (!app) return;
+  const expand=()=>{try{app.expand?.();}catch{}};
+  const sync=()=>{
+    try {
+      const h=Number(app.viewportHeight);
+      if(Number.isFinite(h)&&h>100&&h<10000) doc.documentElement.style.setProperty("--pm-height",h+"px");
+      doc.documentElement.dataset.fullscreen=app.isFullscreen?"true":"false";
+    }catch{}
+  };
+  try { app.ready?.(); } catch {}
+  expand();
+  if(!app.initData) return;
+  try {
+    if(!app.isVersionAtLeast?.("8.0") || typeof app.requestFullscreen!=="function") {sync();return;}
+    ["fullscreenChanged","safeAreaChanged","contentSafeAreaChanged","viewportChanged"].forEach(event=>{
+      try {app.onEvent?.(event,sync);}catch{}
+    });
+    let failed=false;
+    try {app.onEvent?.("fullscreenFailed",()=>{if(!failed&&!app.isFullscreen){failed=true;expand();}sync();});}catch{}
+    try {app.setHeaderColor?.(app.colorScheme==="light"?"#eef3fb":"#0a101d");}catch{}
+    sync();
+    if(!app.isFullscreen) app.requestFullscreen();
+  }catch {expand();sync();}
+}
+initTelegramViewport(tg,document);
+// PM_TELEGRAM_FULLSCREEN_END
 function theme(value) {
   document.documentElement.dataset.theme = value === "light" ? "light" : "dark";
   icon($("theme"), value === "light" ? "moon" : "sun");
+  try {if(tg?.isVersionAtLeast?.("6.9"))tg.setHeaderColor?.(value==="light"?"#eef3fb":"#0a101d");}catch{}
   try { localStorage.setItem("pm.theme", document.documentElement.dataset.theme); } catch {}
 }
 try { theme(localStorage.getItem("pm.theme") || tg?.colorScheme || "dark"); } catch { theme("dark"); }
@@ -3075,6 +3413,7 @@ function leave(reason) {
   $("askConsent").checked=false; $("question").value="";
   ["sellerChats","sellerThread","sellerGoods","sellerSales"].forEach(id=>$(id).replaceChildren());
   $("sellerThreadName").textContent="Выберите чат"; $("sellerState").textContent="";
+  $("sellerDiagnostics").replaceChildren(); delete $("sellerDiagnosticPanel").dataset.seenError;
   token = ""; model = false; messages = []; queue = []; trail = []; remaining = [];
   stopPlayer(); renderDialogue(); drawQueue();
   $("accountPanel").close(); $("main").hidden = $("dock").hidden = true;
