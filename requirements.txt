@@ -6,3 +6,4 @@ httpx[socks]==0.29.0
 openai==2.54.0
 mutagen==1.47.0
 imageio-ffmpeg==0.6.0
+cryptography
